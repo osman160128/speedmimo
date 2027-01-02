@@ -74,6 +74,62 @@ def gdqg_key_matrix(x, bits, discard=DISCARD, ref=None, drop_guard=True):
     return full
 
 
+def eqprob_key_matrix(x, bits=BITS_RE, discard=DISCARD, ref=None,
+                      drop_guard=True, interleave_seed=2026):
+    """Equal-probability adaptive quantization with symmetric guard bands.
+
+    Unlike gdqg_key_matrix (which assumes Gaussian CSI via ndtr and puts
+    guard bands of unequal width on tail vs. middle intervals), this fits
+    adaptive quantiles of `ref` (or `x` if None) per user and per real/imag
+    component. Every one of the 2**bits code intervals has equal probability
+    (1/2**bits - discard/2**bits), so all codes are equiprobable conditioned
+    on validity and Gray-coded bits have P(1) = 0.5 by construction.
+
+    A public fixed permutation of bit positions decorrelates neighbouring
+    subcarriers before guard-band positions are removed. Alice and Bob apply
+    the same permutation, so key agreement is unchanged.
+    """
+    src = x if ref is None else ref
+    n = int(np.prod(x.shape[:-2]))
+    n_levels = 2 ** bits
+    eps = discard / (2 * n_levels)
+    parts = []
+
+    for is_real in (True, False):
+        x_part = x.real if is_real else x.imag
+        src_part = src.real if is_real else src.imag
+        src_flat = src_part.reshape(n, -1)
+        x_flat = x_part.reshape(n, -1)
+
+        # Interval k: [Q(k/2**bits + eps), Q((k+1)/2**bits - eps))
+        qs_lo = (np.arange(n_levels) + eps) / n_levels
+        qs_hi = (np.arange(1, n_levels + 1) - eps) / n_levels
+        lower = np.quantile(src_flat, qs_lo, axis=1).T
+        upper = np.quantile(src_flat, qs_hi, axis=1).T
+
+        valid = np.zeros(x_flat.shape, dtype=bool)
+        code = np.zeros(x_flat.shape, dtype=np.int64)
+        for k in range(n_levels):
+            m = (x_flat >= lower[:, k:k + 1]) & (x_flat < upper[:, k:k + 1])
+            code[m] = k
+            valid[m] = True
+
+        g = gray_encode(code)
+        shifts = np.arange(bits - 1, -1, -1)
+        bb = ((g[..., None] >> shifts) & 1).astype(np.uint8)
+        bad = np.broadcast_to(~valid[..., None], bb.shape)
+        bb = np.where(bad, DROPPED, bb).astype(np.uint8)
+        parts.append(bb.reshape(n, -1))
+
+    full = np.concatenate(parts, axis=-1)
+    if interleave_seed is not None:
+        perm = np.random.default_rng(interleave_seed).permutation(full.shape[1])
+        full = full[:, perm]
+    if drop_guard:
+        return [k[k != DROPPED] for k in full]
+    return full
+
+
 def key_error_rate(ka, kb):
     """Fraction of mismatching bits, ignoring guard-band positions."""
     if isinstance(ka, np.ndarray) and isinstance(kb, np.ndarray):
